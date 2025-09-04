@@ -1,12 +1,12 @@
 use super::messages::{SubscriptionUpdateMessage, SwitchedServerMessage, ToProtocol, TransactionUpdateMessage};
 use super::{ClientConnection, DataMessage, Protocol};
 use crate::energy::EnergyQuanta;
-use crate::execution_context::WorkloadType;
 use crate::host::module_host::{EventStatus, ModuleEvent, ModuleFunctionCall};
 use crate::host::{ReducerArgs, ReducerId};
 use crate::identity::Identity;
 use crate::messages::websocket::{CallReducer, ClientMessage, OneOffQuery};
 use crate::worker_metrics::WORKER_METRICS;
+use spacetimedb_datastore::execution_context::WorkloadType;
 use spacetimedb_lib::de::serde::DeserializeWrapper;
 use spacetimedb_lib::identity::RequestId;
 use spacetimedb_lib::{bsatn, ConnectionId, Timestamp};
@@ -46,10 +46,11 @@ pub async fn handle(client: &ClientConnection, message: DataMessage, timer: Inst
             .map_args(|b| ReducerArgs::Bsatn(message_buf.slice_ref(b))),
     };
 
-    let mod_info = client.module.info();
+    let module = client.module();
+    let mod_info = module.info();
     let mod_metrics = &mod_info.metrics;
     let database_identity = mod_info.database_identity;
-    let db = &client.module.replica_ctx().relational_db;
+    let db = &module.replica_ctx().relational_db;
     let record_metrics = |wl| {
         move |metrics| {
             if let Some(metrics) = metrics {
@@ -120,8 +121,8 @@ pub async fn handle(client: &ClientConnection, message: DataMessage, timer: Inst
             message_id,
         }) => {
             let res = match client.config.protocol {
-                Protocol::Binary => client.one_off_query_bsatn(&query, &message_id, timer),
-                Protocol::Text => client.one_off_query_json(&query, &message_id, timer),
+                Protocol::Binary => client.one_off_query_bsatn(&query, &message_id, timer).await,
+                Protocol::Text => client.one_off_query_json(&query, &message_id, timer).await,
             };
             mod_metrics
                 .request_round_trip_sql
@@ -141,7 +142,7 @@ pub async fn handle(client: &ClientConnection, message: DataMessage, timer: Inst
 }
 
 #[derive(thiserror::Error, Debug)]
-#[error("error executing message (reducer: {reducer:?}) (err: {err:?})")]
+#[error("error executing message (reducer: {reducer:?}) (err: {err:#})")]
 pub struct MessageExecutionError {
     pub reducer: Option<Box<str>>,
     pub reducer_id: Option<ReducerId>,

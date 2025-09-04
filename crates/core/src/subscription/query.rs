@@ -107,7 +107,11 @@ pub fn compile_query_with_hashes(
     let tx = SchemaViewer::new(tx, auth);
     let (plans, has_param) = SubscriptionPlan::compile(input, &tx, auth)?;
 
-    if has_param {
+    if auth.is_owner() || has_param {
+        // Note that when generating hashes for queries from owners,
+        // we always treat them as if they were parameterized by :sender.
+        // This is because RLS is not applicable to owners.
+        // Hence owner hashes must never overlap with client hashes.
         return Ok(Plan::new(plans, hash_with_param, input.to_owned()));
     }
     Ok(Plan::new(plans, hash, input.to_owned()))
@@ -146,25 +150,26 @@ mod tests {
         begin_mut_tx, begin_tx, insert, with_auto_commit, with_read_only, TestDB,
     };
     use crate::db::relational_db::MutTx;
-    use crate::execution_context::Workload;
     use crate::host::module_host::{DatabaseTableUpdate, DatabaseUpdate, UpdatesRelValue};
     use crate::sql::execute::collect_result;
     use crate::sql::execute::tests::run_for_testing;
+    use crate::subscription::module_subscription_manager::QueriedTableIndexIds;
     use crate::subscription::subscription::{legacy_get_all, ExecutionSet};
     use crate::subscription::tx::DeltaTx;
     use crate::vm::tests::create_table_with_rows;
     use crate::vm::DbProgram;
     use itertools::Itertools;
-    use spacetimedb_client_api_messages::websocket::{BsatnFormat, Compression};
+    use spacetimedb_client_api_messages::websocket::{BsatnFormat, CompressableQueryUpdate, Compression};
+    use spacetimedb_datastore::execution_context::Workload;
     use spacetimedb_lib::bsatn;
     use spacetimedb_lib::db::auth::{StAccess, StTableType};
     use spacetimedb_lib::error::ResultTest;
     use spacetimedb_lib::identity::AuthCtx;
     use spacetimedb_lib::metrics::ExecutionMetrics;
-    use spacetimedb_lib::relation::FieldName;
     use spacetimedb_lib::Identity;
     use spacetimedb_primitives::{ColId, TableId};
     use spacetimedb_sats::{product, AlgebraicType, ProductType, ProductValue};
+    use spacetimedb_schema::relation::FieldName;
     use spacetimedb_schema::schema::*;
     use spacetimedb_vm::eval::run_ast;
     use spacetimedb_vm::eval::test_helpers::{mem_table, mem_table_without_table_name, scalar};
@@ -348,7 +353,7 @@ mod tests {
         total_tables: usize,
         rows: &[ProductValue],
     ) -> ResultTest<()> {
-        let result = s.eval::<BsatnFormat>(db, tx, None, Compression::Brotli).tables;
+        let result = s.eval::<BsatnFormat>(db, tx, None, Compression::None).tables;
         assert_eq!(
             result.len(),
             total_tables,
@@ -358,7 +363,10 @@ mod tests {
         let result = result
             .into_iter()
             .flat_map(|x| x.updates)
-            .map(|x| x.maybe_decompress())
+            .map(|x| match x {
+                CompressableQueryUpdate::Uncompressed(x) => x,
+                _ => unreachable!(),
+            })
             .flat_map(|x| {
                 (&x.deletes)
                     .into_iter()
@@ -761,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    /// TODO: This test is a slight modifaction of [test_eval_incr_for_index_join].
+    /// TODO: This test is a slight modification of [test_eval_incr_for_index_join].
     /// Essentially the WHERE condition is on different tables.
     /// Should refactor to reduce duplicate logic between the two tests.
     fn test_eval_incr_for_left_semijoin() -> ResultTest<()> {
@@ -1081,7 +1089,7 @@ mod tests {
         let table_id = plan.subscribed_table_id();
         // This awful construction to convert `Arc<str>` into `Box<str>`.
         let table_name = (&**plan.subscribed_table_name()).into();
-        let tx = DeltaTx::new(&tx, &data);
+        let tx = DeltaTx::new(&tx, &data, &QueriedTableIndexIds::from_iter(plan.index_ids()));
 
         // IMPORTANT: FOR TESTING ONLY!
         //
@@ -1284,10 +1292,9 @@ mod tests {
         assert_eq!(result.tables.len(), 1);
         assert_eq!(result.tables[0], insert_op(lhs_id, "lhs", product!(5, 10)));
 
-        // The lhs row must always probe the rhs index.
-        // The rhs row passes the rhs filter,
-        // resulting in a probe of the rhs index.
-        assert_eq!(metrics.index_seeks, 2);
+        // Because we only have inserts, only 3 delta queries are evaluated,
+        // each one an index join, and each one probing the join index exactly once.
+        assert_eq!(metrics.index_seeks, 3);
         Ok(())
     }
 
@@ -1314,10 +1321,13 @@ mod tests {
         // No updates to report
         assert_eq!(result.tables.len(), 0);
 
-        // The lhs row must always probe the rhs index.
-        // The rhs row doesn't pass the rhs filter,
+        // Because we only have inserts, only 3 delta queries are evaluated,
+        // each one an index join, and each one probing the join index at most once.
+        //
+        // The lhs row always probes the rhs index,
+        // but the rhs row doesn't pass the rhs filter,
         // hence it doesn't survive to probe the lhs index.
-        assert_eq!(metrics.index_seeks, 1);
+        assert_eq!(metrics.index_seeks, 2);
         Ok(())
     }
 
@@ -1345,10 +1355,9 @@ mod tests {
         assert_eq!(result.tables.len(), 1);
         assert_eq!(result.tables[0], delete_op(lhs_id, "lhs", product!(0, 5)));
 
-        // The lhs row must always probe the rhs index.
-        // The rhs row passes the rhs filter,
-        // resulting in a probe of the rhs index.
-        assert_eq!(metrics.index_seeks, 2);
+        // Because we only have inserts, only 3 delta queries are evaluated,
+        // each one an index join, and each one probing the join index exactly once.
+        assert_eq!(metrics.index_seeks, 3);
         Ok(())
     }
 
@@ -1375,10 +1384,13 @@ mod tests {
         // No updates to report
         assert_eq!(result.tables.len(), 0);
 
-        // The lhs row must always probe the rhs index.
-        // The rhs row doesn't pass the rhs filter,
+        // Because we only have inserts, only 3 delta queries are evaluated,
+        // each one an index join, and each one probing the join index at most once.
+        //
+        // The lhs row always probes the rhs index,
+        // but the rhs row doesn't pass the rhs filter,
         // hence it doesn't survive to probe the lhs index.
-        assert_eq!(metrics.index_seeks, 1);
+        assert_eq!(metrics.index_seeks, 2);
         Ok(())
     }
 
@@ -1424,10 +1436,10 @@ mod tests {
             },
         );
 
-        // The lhs rows must always probe the rhs index.
-        // The rhs rows pass the rhs filter,
-        // resulting in probes of the rhs index.
-        assert_eq!(metrics.index_seeks, 4);
+        // Because we have deletes and inserts for both tables,
+        // all 8 delta queries are evaluated,
+        // each one probing the join index exactly once.
+        assert_eq!(metrics.index_seeks, 8);
         Ok(())
     }
 }

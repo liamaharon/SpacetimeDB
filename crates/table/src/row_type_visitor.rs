@@ -27,17 +27,18 @@
 //! The `VarLenMembers` impl for `VarLenVisitorProgram`
 //! implements a simple interpreter loop for the var-len visitor bytecode.
 
-use crate::{layout::ProductTypeLayoutView, MemoryUsage};
-
 use super::{
     indexes::{Byte, Bytes, PageOffset},
-    layout::{align_to, AlgebraicTypeLayout, HasLayout, RowTypeLayout, SumTypeLayout},
     page::get_ref,
     var_len::{VarLenMembers, VarLenRef},
 };
 use core::fmt;
 use core::marker::PhantomData;
 use itertools::Itertools;
+use spacetimedb_sats::layout::{
+    align_to, AlgebraicTypeLayout, HasLayout, ProductTypeLayoutView, RowTypeLayout, SumTypeLayout,
+};
+use spacetimedb_sats::memory_usage::MemoryUsage;
 use std::sync::Arc;
 
 /// Construct an implementor of `VarLenMembers`,
@@ -368,8 +369,8 @@ impl MemoryUsage for VarLenVisitorProgram {
     }
 }
 
-/// Evalutes the `program`,
-/// provided the `instr_ptr` as its program counter / intruction pointer,
+/// Evaluates the `program`,
+/// provided the `instr_ptr` as its program counter / instruction pointer,
 /// and a callback `read_tag` to extract a tag at the given offset,
 /// until `Some(offset)` is reached,
 /// or the program halts.
@@ -509,7 +510,7 @@ impl<'row> Iterator for VarLenVisitorProgramIterMut<'_, 'row> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::indexes::Size;
+    use spacetimedb_sats::layout::Size;
     use spacetimedb_sats::{AlgebraicType, ProductType};
 
     fn row_type<T: Into<ProductType>>(row_ty: T) -> RowTypeLayout {
